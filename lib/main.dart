@@ -1,6 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
   runApp(const MainApp());
 }
 
@@ -9,15 +14,72 @@ class MainApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(home: ListUserDataPage());
+    return const MaterialApp(home: ListUserData());
   }
 }
 
-class ListUserDataPage extends StatefulWidget {
-  const ListUserDataPage({super.key});
+class DatabaseHelper {
+  static Database? _database;
 
-  @override
-  State<ListUserDataPage> createState() => _ListUserDataPageState();
+  static Future<Database> get database async {
+    if (_database != null) return _database!;
+    _database = await _initDB();
+    return _database!;
+  }
+
+  static Future<Database> _initDB() async {
+    String path = p.join(await getDatabasesPath(), "User_db.db");
+
+    return await openDatabase(
+      path,
+      version: 2, // ← dinaikkan jadi 2
+      onCreate: (db, version) {
+        return db.execute(
+          "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, nama TEXT, umur INTEGER)",
+        );
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        // ← hapus tabel lama lalu buat ulang dengan skema baru
+        await db.execute("DROP TABLE IF EXISTS users");
+        await db.execute(
+          "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, nama TEXT, umur INTEGER)",
+        );
+      },
+    );
+  }
+
+  static Future<int> insertData(UserModel userModel) async {
+    final db = await database;
+    Map<String, dynamic> user = userModel.toJson();
+
+    return await db.insert(
+      "users",
+      user,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  static Future<List<UserModel>> getData() async {
+    final db = await database;
+    List<Map<String, Object?>> result = await db.query("users");
+    List<UserModel> users = result.map((userMap) {
+      return UserModel.fromJson(userMap);
+    }).toList();
+
+    return users;
+  }
+
+  static Future<int> updateData(int id, UserModel userModel) async {
+    final db = await database;
+    var user = userModel.toJson()..remove("id");
+
+    return await db.update("users", user, where: "id=?", whereArgs: [id]);
+  }
+
+  static Future<int> deleteData(int id) async {
+    final db = await database;
+    return await db.delete("users", where: "id=?", whereArgs: [id]);
+  }
 }
 
 class UserModel {
@@ -25,19 +87,42 @@ class UserModel {
   String nama = "";
   int umur = 0;
 
-  UserModel({this.id, required this.nama, required this.umur});
+  UserModel(this.id, {required this.nama, required this.umur});
+
+  factory UserModel.fromJson(Map<String, dynamic> json) {
+    return UserModel(json["id"], nama: json["nama"], umur: json["umur"]);
+  }
+
+  Map<String, dynamic> toJson() {
+    return {"id": id, "nama": nama, "umur": umur};
+  }
 }
 
-class _ListUserDataPageState extends State<ListUserDataPage> {
+class ListUserData extends StatefulWidget {
+  const ListUserData({super.key});
+
+  @override
+  State<ListUserData> createState() => _ListUserDataState();
+}
+
+class _ListUserDataState extends State<ListUserData> {
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _umurCtrl = TextEditingController();
 
-  List<UserModel> userList = [
-    UserModel(id: 1, nama: "Satu", umur: 10),
-    UserModel(id: 2, nama: "Dua", umur: 20),
-    UserModel(id: 3, nama: "Tiga", umur: 30),
-    UserModel(id: 4, nama: "Empat", umur: 40),
-  ];
+  List<UserModel> userList = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _reloadData();
+  }
+
+  void _reloadData() async {
+    var users = await DatabaseHelper.getData();
+    setState(() {
+      userList = users;
+    });
+  }
 
   void _form(int? id) {
     if (id != null) {
@@ -82,21 +167,15 @@ class _ListUserDataPageState extends State<ListUserDataPage> {
     );
   }
 
-  void _save(int? id, String nama, int umur) {
-    if (id != null) {
-      var user = userList.firstWhere((data) => data.id == id);
-      setState(() {
-        user.nama = nama;
-        user.umur = umur;
-      });
-    } else {
-      var nextId = userList.length + 1;
-      var newUser = UserModel(id: nextId, nama: nama, umur: umur);
-      setState(() {
-        userList.add(newUser);
-      });
-    }
+  void _save(int? id, String nama, int umur) async {
+    var newUser = UserModel(null, nama: nama, umur: umur);
 
+    if (id != null) {
+      await DatabaseHelper.updateData(id, newUser);
+    } else {
+      await DatabaseHelper.insertData(newUser);
+    }
+    _reloadData();
     Navigator.pop(context);
   }
 
@@ -108,14 +187,13 @@ class _ListUserDataPageState extends State<ListUserDataPage> {
         content: Text("Apakah anda yakin ingin menghapus data ini?"),
         actions: [
           TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-            },
+            onPressed: () => Navigator.pop(context),
             child: Text("Batal"),
           ),
           TextButton(
-            onPressed: () {
-              setState(() => userList.removeWhere((data) => data.id == id));
+            onPressed: () async {
+              await DatabaseHelper.deleteData(id);
+              _reloadData();
               Navigator.pop(context);
             },
             child: Text("Hapus"),
@@ -133,12 +211,12 @@ class _ListUserDataPageState extends State<ListUserDataPage> {
         itemCount: userList.length,
         itemBuilder: (cxt, i) => ListTile(
           title: Text(userList[i].nama),
-          subtitle: Text("umur: ${userList[i].umur} tahun"),
+          subtitle: Text("umur: ${userList[i].umur} Tahun"),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextButton(
-                onPressed: () => _form(userList[i].id!),
+                onPressed: () => _form(userList[i].id),
                 child: Icon(Icons.edit),
               ),
               TextButton(
